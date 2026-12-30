@@ -1,5 +1,4 @@
-import * as z from 'zod'
-import { lazyZodSchema } from '../schema/lazy-zod-schema'
+import { isPlainRecord } from '../validation/plain-record'
 import { isTuiAgent } from './catalog/tui-agent-config'
 import {
   quoteStartupArg,
@@ -15,15 +14,15 @@ const CUSTOM_CLI_AGENT_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
 const CUSTOM_CLI_ICON_MAX_URL_LENGTH = 65_536
 const SVG_DATA_URL_PREFIX = 'data:image/svg+xml'
 
-function isReservedCustomCliAgentId(id: string): boolean {
+export function isReservedCustomCliAgentId(id: string): boolean {
   return id === 'dsb' || isTuiAgent(id)
 }
 
-function isValidCustomCliAgentId(id: string): boolean {
+export function isValidCustomCliAgentId(id: string): boolean {
   return CUSTOM_CLI_AGENT_ID_PATTERN.test(id) && !isReservedCustomCliAgentId(id)
 }
 
-function isValidCustomCliIconUrl(value: string): boolean {
+export function isValidCustomCliIconUrl(value: string): boolean {
   const trimmed = value.trim()
   if (trimmed.length === 0 || trimmed.length > CUSTOM_CLI_ICON_MAX_URL_LENGTH) {
     return false
@@ -42,8 +41,8 @@ function isValidCustomCliIconUrl(value: string): boolean {
 }
 
 export const MAX_CUSTOM_CLI_AGENTS = 32
-const MAX_CUSTOM_CLI_ARGS = 64
-const MAX_CUSTOM_CLI_ENV = 64
+export const MAX_CUSTOM_CLI_ARGS = 64
+export const MAX_CUSTOM_CLI_ENV = 64
 
 export const CUSTOM_CLI_HOOK_PRESETS = [
   'none',
@@ -86,9 +85,12 @@ export type CustomCliAgentsSettings = {
   customCliAgents?: CustomCliAgentConfig[]
 }
 
-const CUSTOM_CLI_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
-const FORBIDDEN_CLI_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+export const CUSTOM_CLI_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+export const FORBIDDEN_CLI_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const PROCESS_EXT_RE = /\.(?:exe|cmd|bat|ps1)$/i
+const CONTROL_NEWLINE_RE = /[\0\r\n]/
+const HOOK_PRESET_SET: ReadonlySet<string> = new Set(CUSTOM_CLI_HOOK_PRESETS)
+const PROMPT_MODE_SET: ReadonlySet<string> = new Set(CUSTOM_CLI_PROMPT_MODES)
 // cmd keeps % bare so %LOCALAPPDATA%\agent.exe still expands.
 const SAFE_UNQUOTED_CMD_RE: Record<AgentStartupShell, RegExp> = {
   posix: /^[A-Za-z0-9_./][A-Za-z0-9_./-]*$/,
@@ -96,59 +98,162 @@ const SAFE_UNQUOTED_CMD_RE: Record<AgentStartupShell, RegExp> = {
   cmd: /^[A-Za-z0-9_%./\\][A-Za-z0-9_@%+:./\\-]*$/
 }
 
-export const customCliAgentConfigSchema = lazyZodSchema(() =>
-  z.object({
-    id: z
-      .string()
-      .trim()
-      .refine((id) => isValidCustomCliAgentId(id), 'Invalid custom CLI agent id'),
-    name: z.string().trim().min(1).max(80),
-    command: z
-      .string()
-      .trim()
-      .min(1)
-      .max(1024)
-      .refine((value) => !/[\0\r\n]/.test(value), 'Command cannot contain newlines'),
-    args: z.array(z.string().max(4096)).max(MAX_CUSTOM_CLI_ARGS).default([]),
-    detectCmd: z
-      .string()
-      .trim()
-      .min(1)
-      .max(256)
-      .refine((value) => !/[\0\r\n]/.test(value), 'Detection command cannot contain newlines')
-      .optional(),
-    expectedProcess: z.string().trim().min(1).max(128).optional(),
-    env: z
-      .record(
-        z
-          .string()
-          .regex(CUSTOM_CLI_ENV_KEY_RE, 'Invalid environment variable name')
-          .refine(
-            (key) => !FORBIDDEN_CLI_ENV_KEYS.has(key),
-            'Unsupported environment variable name'
-          ),
-        z.string().max(16_384)
-      )
-      .refine(
-        (record) => Object.keys(record).length <= MAX_CUSTOM_CLI_ENV,
-        'Too many environment variables'
-      )
-      .optional(),
-    promptInjectionMode: z.enum(CUSTOM_CLI_PROMPT_MODES).optional(),
-    promptFlag: z.string().trim().min(1).max(64).optional(),
-    hookPreset: z.enum(CUSTOM_CLI_HOOK_PRESETS).optional(),
-    iconUrl: z
-      .string()
-      .trim()
-      .refine((value) => isValidCustomCliIconUrl(value), 'Invalid icon URL')
-      .optional(),
-    iconMonochrome: z.boolean().optional()
-  })
-)
+function readTrimmedString(
+  value: unknown,
+  maxLength: number,
+  rejectNewlines = false
+): string | null {
+  if (typeof value !== 'string') {
+    return null
+  }
+  const trimmed = value.trim()
+  if (trimmed.length < 1 || trimmed.length > maxLength) {
+    return null
+  }
+  if (rejectNewlines && CONTROL_NEWLINE_RE.test(trimmed)) {
+    return null
+  }
+  return trimmed
+}
 
-export const customCliAgentsSchema = lazyZodSchema(() =>
-  z.array(customCliAgentConfigSchema).max(MAX_CUSTOM_CLI_AGENTS)
-)
+function parseCustomCliArgs(raw: unknown): string[] | null {
+  if (raw === undefined) {
+    return []
+  }
+  if (!Array.isArray(raw) || raw.length > MAX_CUSTOM_CLI_ARGS) {
+    return null
+  }
+  const args: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.length > 4096) {
+      return null
+    }
+    args.push(item)
+  }
+  return args
+}
+
+function parseCustomCliEnv(raw: unknown): Record<string, string> | undefined | null {
+  if (raw === undefined) {
+    return undefined
+  }
+  if (!isPlainRecord(raw)) {
+    return null
+  }
+  const entries = Object.entries(raw)
+  if (entries.length > MAX_CUSTOM_CLI_ENV) {
+    return null
+  }
+  const env: Record<string, string> = {}
+  for (const [key, value] of entries) {
+    if (
+      !CUSTOM_CLI_ENV_KEY_RE.test(key) ||
+      FORBIDDEN_CLI_ENV_KEYS.has(key) ||
+      typeof value !== 'string' ||
+      value.length > 16_384
+    ) {
+      return null
+    }
+    env[key] = value
+  }
+  return env
+}
+
+function parseCustomCliAgentConfig(raw: unknown): CustomCliAgentConfig | null {
+  if (!isPlainRecord(raw)) {
+    return null
+  }
+  if (typeof raw.id !== 'string') {
+    return null
+  }
+  const id = raw.id.trim()
+  if (!isValidCustomCliAgentId(id)) {
+    return null
+  }
+  const name = readTrimmedString(raw.name, 80)
+  const command = readTrimmedString(raw.command, 1024, true)
+  const args = parseCustomCliArgs(raw.args)
+  if (!name || !command || !args) {
+    return null
+  }
+  let detectCmd: string | undefined
+  if (raw.detectCmd !== undefined) {
+    const parsed = readTrimmedString(raw.detectCmd, 256, true)
+    if (!parsed) {
+      return null
+    }
+    detectCmd = parsed
+  }
+  let expectedProcess: string | undefined
+  if (raw.expectedProcess !== undefined) {
+    const parsed = readTrimmedString(raw.expectedProcess, 128)
+    if (!parsed) {
+      return null
+    }
+    expectedProcess = parsed
+  }
+  const env = parseCustomCliEnv(raw.env)
+  if (env === null) {
+    return null
+  }
+  let promptInjectionMode: CustomCliPromptInjectionMode | undefined
+  if (raw.promptInjectionMode !== undefined) {
+    if (
+      typeof raw.promptInjectionMode !== 'string' ||
+      !PROMPT_MODE_SET.has(raw.promptInjectionMode)
+    ) {
+      return null
+    }
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: Verified membership in CUSTOM_CLI_PROMPT_MODES via PROMPT_MODE_SET.
+    promptInjectionMode = raw.promptInjectionMode as CustomCliPromptInjectionMode
+  }
+  let promptFlag: string | undefined
+  if (raw.promptFlag !== undefined) {
+    const parsed = readTrimmedString(raw.promptFlag, 64)
+    if (!parsed) {
+      return null
+    }
+    promptFlag = parsed
+  }
+  let hookPreset: CustomCliHookPreset | undefined
+  if (raw.hookPreset !== undefined) {
+    if (typeof raw.hookPreset !== 'string' || !HOOK_PRESET_SET.has(raw.hookPreset)) {
+      return null
+    }
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: Verified membership in CUSTOM_CLI_HOOK_PRESETS via HOOK_PRESET_SET.
+    hookPreset = raw.hookPreset as CustomCliHookPreset
+  }
+  let iconUrl: string | undefined
+  if (raw.iconUrl !== undefined) {
+    if (typeof raw.iconUrl !== 'string') {
+      return null
+    }
+    const trimmed = raw.iconUrl.trim()
+    if (!isValidCustomCliIconUrl(trimmed)) {
+      return null
+    }
+    iconUrl = trimmed
+  }
+  if (raw.iconMonochrome !== undefined && typeof raw.iconMonochrome !== 'boolean') {
+    return null
+  }
+  return {
+    id,
+    name,
+    command,
+    args,
+    ...(detectCmd ? { detectCmd } : {}),
+    ...(expectedProcess ? { expectedProcess } : {}),
+    ...(env && Object.keys(env).length > 0 ? { env } : {}),
+    ...(promptInjectionMode && promptInjectionMode !== 'stdin-after-start'
+      ? { promptInjectionMode }
+      : {}),
+    ...(promptInjectionMode === 'flag-prompt' && promptFlag ? { promptFlag } : {}),
+    ...(hookPreset && hookPreset !== 'none' ? { hookPreset } : {}),
+    ...(iconUrl ? { iconUrl } : {}),
+    ...(iconUrl && raw.iconMonochrome ? { iconMonochrome: true } : {})
+  }
+}
 
 /** Strips invalid, reserved, or duplicate entries so host settings remain safe across upgrades. */
 export function normalizeCustomCliAgents(raw: unknown): CustomCliAgentConfig[] {
@@ -161,33 +266,12 @@ export function normalizeCustomCliAgents(raw: unknown): CustomCliAgentConfig[] {
     if (normalized.length >= MAX_CUSTOM_CLI_AGENTS) {
       break
     }
-    const parsed = customCliAgentConfigSchema.safeParse(item)
-    if (!parsed.success) {
-      continue
-    }
-    const entry = parsed.data
-    if (isReservedCustomCliAgentId(entry.id) || seen.has(entry.id)) {
+    const entry = parseCustomCliAgentConfig(item)
+    if (!entry || isReservedCustomCliAgentId(entry.id) || seen.has(entry.id)) {
       continue
     }
     seen.add(entry.id)
-    normalized.push({
-      id: entry.id,
-      name: entry.name,
-      command: entry.command,
-      args: entry.args,
-      ...(entry.detectCmd ? { detectCmd: entry.detectCmd } : {}),
-      ...(entry.expectedProcess ? { expectedProcess: entry.expectedProcess } : {}),
-      ...(entry.env && Object.keys(entry.env).length > 0 ? { env: entry.env } : {}),
-      ...(entry.promptInjectionMode && entry.promptInjectionMode !== 'stdin-after-start'
-        ? { promptInjectionMode: entry.promptInjectionMode }
-        : {}),
-      ...(entry.promptInjectionMode === 'flag-prompt' && entry.promptFlag
-        ? { promptFlag: entry.promptFlag }
-        : {}),
-      ...(entry.hookPreset && entry.hookPreset !== 'none' ? { hookPreset: entry.hookPreset } : {}),
-      ...(entry.iconUrl ? { iconUrl: entry.iconUrl } : {}),
-      ...(entry.iconUrl && entry.iconMonochrome ? { iconMonochrome: true } : {})
-    })
+    normalized.push(entry)
   }
   return normalized
 }
