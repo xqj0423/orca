@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module'
 import process from 'node:process'
 import type { DatabaseSync } from 'node:sqlite'
 import { bunAotSqliteLibraryPath } from '../../../src/shared/runtime/bun-aot-sqlite-library'
@@ -7,11 +6,10 @@ import sqlitePin from '../native-build/macos/sqlite-macos.json'
 type BunSqlite = { Database: { setCustomSQLite(path: string): boolean } }
 type NodeSqlite = { DatabaseSync: typeof DatabaseSync }
 
-const load = createRequire(import.meta.url)
-
 function openMemoryDatabase(): DatabaseSync {
-  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: node:sqlite is a Bun builtin.
-  const { DatabaseSync } = load('node:sqlite') as NodeSqlite
+  // Static require avoids createRequire blocking Bun AOT --trim.
+  // oxlint-disable-next-line typescript/no-require-imports, typescript/consistent-type-assertions -- SAFETY: node:sqlite is a Bun builtin.
+  const { DatabaseSync } = require('node:sqlite') as NodeSqlite
   return new DatabaseSync(':memory:')
 }
 
@@ -23,8 +21,9 @@ export function loadBundledSqlite(): void {
   if (process.platform !== 'darwin') {
     return
   }
-  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: bun:sqlite is a Bun builtin.
-  const { Database } = load('bun:sqlite') as BunSqlite
+  // Static require lets Bun AOT drop bun:sqlite off macOS without createRequire blocking --trim.
+  // oxlint-disable-next-line typescript/no-require-imports, typescript/consistent-type-assertions -- SAFETY: bun:sqlite is a Bun builtin.
+  const { Database } = require('bun:sqlite') as BunSqlite
   Database.setCustomSQLite(bunAotSqliteLibraryPath(process.execPath))
   const db = openMemoryDatabase()
   try {
